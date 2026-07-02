@@ -57,6 +57,16 @@ android {
     buildTypes {
         release {
             signingConfig = signingConfigs.getByName("release")
+            // Firebase Crashlytics: upload de mapping.txt fica manual via CLI
+            // (`firebase crashlytics:symbols:upload`). Sem esse override, o
+            // Gradle bundleRelease trava em CLOSE_WAIT contra o endpoint do
+            // Firebase (2026-07-02: build da 1.0.6+138 hangando 30min+ no
+            // uploadCrashlyticsMappingFileRelease). Crashes ainda são
+            // coletados normalmente — só a symbolication automática é que
+            // não roda no build local.
+            configure<com.google.firebase.crashlytics.buildtools.gradle.CrashlyticsExtension> {
+                mappingFileUploadEnabled = false
+            }
         }
     }
 }
