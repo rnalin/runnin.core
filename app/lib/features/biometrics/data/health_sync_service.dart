@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:health/health.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 import 'package:runnin/core/analytics/analytics_service.dart';
+import 'package:runnin/core/logger/logger.dart';
 import 'package:runnin/features/biometrics/data/biometric_remote_datasource.dart';
 
 /// Sincroniza dados de Apple HealthKit (iOS) / Google Health Connect (Android)
@@ -105,6 +106,50 @@ class HealthSyncService {
 
   static const _types = <HealthDataType>[..._fastTypes, ..._slowTypes];
 
+  /// Tipos que NÃO existem no Health Connect (Android) — pedir esses pro
+  /// plugin no Android faz requestAuthorization retornar false mesmo com
+  /// user autorizando tudo no sheet, e queries subsequentes lançam exception
+  /// abortando a lista.
+  ///
+  /// Diagnóstico: bug reportado 2026-07-02 — user autoriza Health Connect
+  /// mas app mostra "Conectar" e não sync. Types listados abaixo não têm
+  /// permission declarada no AndroidManifest.xml (só APPLE_MOVE_TIME e
+  /// APPLE_STAND_TIME eram filtrados; os outros passavam batch e envenenavam
+  /// a request inteira).
+  static const _iosOnlyTypes = <HealthDataType>{
+    HealthDataType.APPLE_MOVE_TIME,
+    HealthDataType.APPLE_STAND_TIME,
+    HealthDataType.WAIST_CIRCUMFERENCE,
+    HealthDataType.SKIN_TEMPERATURE,
+    HealthDataType.WALKING_HEART_RATE,
+    HealthDataType.BODY_MASS_INDEX,
+  };
+
+  /// Lista de tipos válidos pra plataforma atual. No Android, remove tipos
+  /// iOS-only (pra evitar veneno no requestAuthorization/hasPermissions).
+  /// No iOS, retorna [_types] inalterado.
+  List<HealthDataType> get _typesForPlatform {
+    if (!kIsWeb && Platform.isAndroid) {
+      return _types.where((t) => !_iosOnlyTypes.contains(t)).toList();
+    }
+    return _types;
+  }
+
+  /// Mesma coisa mas pros tipos rápidos (usados por sync).
+  List<HealthDataType> get _fastTypesForPlatform {
+    if (!kIsWeb && Platform.isAndroid) {
+      return _fastTypes.where((t) => !_iosOnlyTypes.contains(t)).toList();
+    }
+    return _fastTypes;
+  }
+
+  List<HealthDataType> get _slowTypesForPlatform {
+    if (!kIsWeb && Platform.isAndroid) {
+      return _slowTypes.where((t) => !_iosOnlyTypes.contains(t)).toList();
+    }
+    return _slowTypes;
+  }
+
   bool get isSupported => !kIsWeb && (Platform.isIOS || Platform.isAndroid);
 
   /// Última hora que `syncSince()` completou com sucesso. Usado pela Home
@@ -135,8 +180,11 @@ class HealthSyncService {
   Future<void> ensureAuthorizations() async {
     if (!isSupported) return;
     try {
-      final permissions = _types.map((_) => HealthDataAccess.READ).toList();
-      await _health.requestAuthorization(_types, permissions: permissions);
+      // Filtra tipos iOS-only no Android — 1 tipo desconhecido faz o plugin
+      // rejeitar a request inteira, e o user vê "conectou" mas granted=false.
+      final types = _typesForPlatform;
+      final permissions = types.map((_) => HealthDataAccess.READ).toList();
+      await _health.requestAuthorization(types, permissions: permissions);
       // Throttle 24h: o breakdown itera hasPermissions tipo-por-tipo; rodar
       // em toda abertura só repete o mesmo dado no analytics.
       final lastLog = await _readDateFlag(_lastBreakdownLogKey);
@@ -175,8 +223,20 @@ class HealthSyncService {
       'provider': _sourceLabel,
     });
     try {
-      final permissions = _types.map((_) => HealthDataAccess.READ).toList();
-      final ok = await _health.requestAuthorization(_types, permissions: permissions);
+      // Filtra tipos iOS-only no Android — sem filtro, `requestAuthorization`
+      // pode retornar `false` mesmo com user autorizando tudo no sheet (o
+      // plugin health lança em tipos desconhecidos e a request inteira falha).
+      final types = _typesForPlatform;
+      final permissions = types.map((_) => HealthDataAccess.READ).toList();
+      Logger.info('wearable.request_permissions.begin', context: {
+        'platform': _platformLabel,
+        'typeCount': '${types.length}',
+      });
+      final ok = await _health.requestAuthorization(types, permissions: permissions);
+      Logger.info('wearable.request_permissions.result', context: {
+        'platform': _platformLabel,
+        'granted': '$ok',
+      });
       analytics.logEvent('wearable_permission_result', params: {
         'platform': _platformLabel,
         'provider': _sourceLabel,
@@ -214,18 +274,14 @@ class HealthSyncService {
   /// by design — Apple não confirma quais permissions de saúde foram
   /// granted, pra evitar deduzir condições). Use [permissionsBreakdownFromSamples]
   /// no iOS pra resultados confiáveis via proxy de query.
-  // Tipos exclusivos do Apple HealthKit — não existem no Health Connect.
-  // Filtrados do breakdown no Android pra evitar entradas sempre-falsas.
-  static const _iosOnlyTypes = <HealthDataType>{
-    HealthDataType.APPLE_MOVE_TIME,
-    HealthDataType.APPLE_STAND_TIME,
-  };
+  // _iosOnlyTypes declarado acima (perto de _types) — inclui tipos que não
+  // têm equivalente no Health Connect. Filtrado do breakdown no Android
+  // pra evitar entradas sempre-falsas.
 
   Future<Map<String, bool>> permissionsBreakdown() async {
     if (!isSupported) return const {};
     final granted = <String, bool>{};
-    for (final t in _types) {
-      if (!kIsWeb && Platform.isAndroid && _iosOnlyTypes.contains(t)) continue;
+    for (final t in _typesForPlatform) {
       try {
         final ok = await _health.hasPermissions([t], permissions: [HealthDataAccess.READ]);
         granted[_typeMap[t] ?? t.name] = ok ?? false;
@@ -252,7 +308,7 @@ class HealthSyncService {
     final to = DateTime.now();
     final from = to.subtract(const Duration(days: 7));
     final result = <String, bool>{};
-    for (final t in _types) {
+    for (final t in _typesForPlatform) {
       try {
         final samples = await _health.getHealthDataFromTypes(
           startTime: from,
@@ -270,8 +326,12 @@ class HealthSyncService {
   Future<bool> hasPermissions() async {
     if (!isSupported) return false;
     try {
-      final permissions = _types.map((_) => HealthDataAccess.READ).toList();
-      final ok = await _health.hasPermissions(_types, permissions: permissions);
+      // Mesmo motivo do requestPermissions — hasPermissions([iOS-only]) no
+      // Android retorna false silenciosamente, fazendo devices_page achar
+      // que o user nunca conectou.
+      final types = _typesForPlatform;
+      final permissions = types.map((_) => HealthDataAccess.READ).toList();
+      final ok = await _health.hasPermissions(types, permissions: permissions);
       return ok ?? false;
     } catch (e, st) {
       analytics.recordError(
@@ -294,7 +354,7 @@ class HealthSyncService {
   Future<void> _logPermissionsBreakdown({required String stage}) async {
     if (!isSupported) return;
     final granted = <String, bool>{};
-    for (final t in _types) {
+    for (final t in _typesForPlatform) {
       try {
         final ok = await _health.hasPermissions([t], permissions: [HealthDataAccess.READ]);
         granted[_typeMap[t] ?? t.name] = ok ?? false;
@@ -307,6 +367,19 @@ class HealthSyncService {
       'provider': _sourceLabel,
       'stage': stage,
       ...granted.map((k, v) => MapEntry('granted_$k', v ? 1 : 0)),
+    });
+    // Também loga em Logger.warn pra ficar visível em logcat sem depender
+    // do Firebase Analytics (diagnóstico Galaxy Fit em campo: user reporta
+    // "autorizei mas não conecta" — precisa ver AGORA no logcat quais tipos
+    // saíram false, não esperar Firebase propagar).
+    final falseTypes = granted.entries.where((e) => !e.value).map((e) => e.key).toList();
+    final trueTypes = granted.entries.where((e) => e.value).map((e) => e.key).toList();
+    Logger.warn('wearable.breakdown.$stage', context: {
+      'platform': _platformLabel,
+      'grantedCount': '${trueTypes.length}',
+      'deniedCount': '${falseTypes.length}',
+      'granted': trueTypes.join(','),
+      'denied': falseTypes.join(','),
     });
   }
 
@@ -418,10 +491,13 @@ class HealthSyncService {
         ?? (lastSlowSync != null
             ? lastSlowSync.subtract(const Duration(hours: 36))
             : DateTime.now().subtract(const Duration(days: 7)));
+    // Mesmo filtro por plataforma dos requestPermissions/hasPermissions:
+    // no Android, tipos iOS-only fazem getHealthDataFromTypes lançar; sem
+    // filtro o `perTypeErrors` inflava com ~4-6 falhas por sync.
     final queries = <HealthDataType, DateTime>{
-      for (final t in _fastTypes) t: from,
+      for (final t in _fastTypesForPlatform) t: from,
       if (slowDue)
-        for (final t in _slowTypes) t: slowFrom,
+        for (final t in _slowTypesForPlatform) t: slowFrom,
     };
 
     // Fix TF 63: query POR TIPO em vez de batch. O plugin `health` lança

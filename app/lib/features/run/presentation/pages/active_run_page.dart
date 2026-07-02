@@ -15,6 +15,7 @@ import 'package:runnin/core/theme/app_palette.dart';
 import 'package:runnin/features/badges/presentation/pages/badge_popup_modal.dart';
 import 'package:runnin/features/run/domain/entities/run.dart' show GpsPoint;
 import 'package:runnin/features/run/presentation/bloc/run_bloc.dart';
+import 'package:runnin/features/run/presentation/widgets/gps_debug_panel.dart';
 import 'package:runnin/features/run/presentation/widgets/gps_permission_modal.dart';
 import 'package:runnin/features/subscriptions/presentation/subscription_controller.dart';
 
@@ -338,6 +339,10 @@ class _ActiveRunViewState extends State<_ActiveRunView> {
                   const _IndoorBackground()
                 else
                   _RouteMap(points: state.points),
+                // Painel debug GPS (kDebugMode ou staging) — overlay leve com
+                // counters do stream (received/accepted/dropped/pts). Facilita
+                // diagnosticar "GPS trava desde o início" sem adb logcat.
+                const GpsDebugPanel(),
                 // Banner discreto quando Live Activities está desabilitada
                 // em Ajustes. Detectado pelo plugin retornando reason=
                 // activities_disabled — surfa pro user com instrução curta

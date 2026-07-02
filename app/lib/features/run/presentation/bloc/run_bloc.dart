@@ -20,6 +20,7 @@ import 'package:runnin/features/run/data/datasources/run_coach_remote_datasource
 import 'package:runnin/features/run/data/audio_session_keepalive.dart';
 import 'package:runnin/features/run/data/live_run_coach_session.dart';
 import 'package:runnin/features/run/data/workout_realtime_service.dart';
+import 'package:runnin/features/run/presentation/widgets/gps_debug_panel.dart';
 import 'package:runnin/features/coach_live/data/coach_context_manager.dart';
 import 'package:runnin/features/location_weather/data/location_weather_controller.dart';
 import 'package:runnin/features/run/domain/entities/run.dart';
@@ -907,6 +908,7 @@ class RunBloc extends Bloc<RunEvent, RunState> with WidgetsBindingObserver {
       _lastCoachKm = 0;
       _lastKmStartElapsedS = 0;
       _gpsDriftWindow.clear();
+      GpsDebugStats.instance.reset();
       // Wall-clock anchor pra elapsedS (vide _onTimerTick).
       _startedAtMs = DateTime.now().millisecondsSinceEpoch;
       _pausedTotalMs = 0;
@@ -1342,6 +1344,10 @@ class RunBloc extends Bloc<RunEvent, RunState> with WidgetsBindingObserver {
     if (state.status != RunStatus.active) return;
 
     final pos = event.pos;
+    GpsDebugStats.instance.onReceived(
+      accuracy: pos.accuracy,
+      speed: pos.speed,
+    );
 
     // Antes: descartávamos pontos com accuracy > 10km no web. Resultado:
     // toda fix por WiFi-triangulation (5-20km de raio comum em desktop)
@@ -1363,12 +1369,14 @@ class RunBloc extends Bloc<RunEvent, RunState> with WidgetsBindingObserver {
       final startedAt = _startedAtMs;
       final inWarmup = startedAt != null &&
           (DateTime.now().millisecondsSinceEpoch - startedAt) < _warmupWindowMs;
+      GpsDebugStats.instance.setWarmup(inWarmup);
       final effectiveDisplay =
           inWarmup ? _warmupDisplayThreshold : _displayAccuracyThreshold;
       if (pos.accuracy > effectiveDisplay) {
         if (state.points.isNotEmpty) {
           // ignore: avoid_print
           print('gps.point.dropped accuracy=${pos.accuracy.toStringAsFixed(0)}m threshold=${effectiveDisplay.toStringAsFixed(0)}m warmup=$inWarmup');
+          GpsDebugStats.instance.onDroppedByAccuracy();
           return;
         }
         // ignore: avoid_print
@@ -1448,6 +1456,7 @@ class RunBloc extends Bloc<RunEvent, RunState> with WidgetsBindingObserver {
               'speed=${pos.speed.toStringAsFixed(2)} '
               'dt=${dtSec.toStringAsFixed(1)}s '
               'implied=${impliedSpeed.toStringAsFixed(2)}m/s');
+          GpsDebugStats.instance.onDroppedByDrift();
         }
       }
     }
@@ -1460,6 +1469,7 @@ class RunBloc extends Bloc<RunEvent, RunState> with WidgetsBindingObserver {
     if (stepIdle == true && addedDistance > 0) {
       // ignore: avoid_print
       print('gps.drift.rejected_step_idle raw=${addedDistance.toStringAsFixed(1)}m');
+      GpsDebugStats.instance.onDroppedByStepIdle();
       addedDistance = 0;
     }
 
@@ -1485,6 +1495,7 @@ class RunBloc extends Bloc<RunEvent, RunState> with WidgetsBindingObserver {
                 'sumDist=${sumDist.toStringAsFixed(1)}m '
                 'spanS=${spanS.toStringAsFixed(1)} '
                 'pace=${paceMinKm.toStringAsFixed(1)}min/km');
+            GpsDebugStats.instance.onDroppedByCumulativePace();
             _gpsDriftWindow.removeLast();
             addedDistance = 0;
           }
@@ -1497,9 +1508,38 @@ class RunBloc extends Bloc<RunEvent, RunState> with WidgetsBindingObserver {
     // aqui, cumDist divergia de state.distanceM e os kmIndex ficavam errados
     // (ex: KM07/KM08 com distância real de 4km e speeds de 34 km/h).
     // Primeiro ponto sempre entra (âncora inicial sem ponto anterior).
-    final newPoints = (state.points.isEmpty || addedDistance > 0)
-        ? [...state.points, newPoint]
-        : state.points;
+    //
+    // Fix seed venenoso: getLastKnownPosition() pode retornar seed com
+    // accuracy horrível (WiFi/torre celular/cache velho — 100m a 2km). O
+    // gate de accuracy pra distância exige BOTH last.accuracy ≤ 15m E
+    // pos.accuracy ≤ 15m — seed ruim como `last` bloqueia addedDistance
+    // pra sempre, e a linha abaixo descarta TODOS os pontos reais novos. Mapa
+    // trava eternamente no seed. Detecção: state só tem seed (length==1)
+    // e ele tá acima do threshold. Substitui pelo primeiro fix bom sem
+    // acumular distância (não teleporta).
+    final onlyHasBadSeed = state.points.length == 1 &&
+        state.points.first.accuracy > _accuracyThreshold;
+    final List<GpsPoint> newPoints;
+    if (state.points.isEmpty) {
+      newPoints = [newPoint];
+    } else if (onlyHasBadSeed && pos.accuracy <= _accuracyThreshold) {
+      // ignore: avoid_print
+      print('gps.seed.replaced oldAccuracy=${state.points.first.accuracy.toStringAsFixed(0)}m '
+          'newAccuracy=${pos.accuracy.toStringAsFixed(0)}m');
+      GpsDebugStats.instance.onSeedReplaced();
+      newPoints = [newPoint];
+    } else if (addedDistance > 0) {
+      newPoints = [...state.points, newPoint];
+    } else {
+      newPoints = state.points;
+    }
+    // Counter só quando o ponto realmente entra no state (não conta drops).
+    if (!identical(newPoints, state.points)) {
+      GpsDebugStats.instance.onAccepted(
+        pointsCount: newPoints.length,
+        firstPointAccuracy: newPoints.first.accuracy,
+      );
+    }
     final newDistance = state.distanceM + addedDistance;
 
     // Pace instantâneo pela distância/tempo real dos últimos ~30m (robusto
