@@ -346,6 +346,22 @@ class RunBloc extends Bloc<RunEvent, RunState> with WidgetsBindingObserver {
   final _planRemote = PlanRemoteDatasource();
 
   StreamSubscription<Position>? _gpsSub;
+
+  /// Fix TF 84 — recuperação de GPS "travado no warm-up":
+  ///   - _gpsSilenceWatchdog: Timer periódico (5s) que dispara resubscribe
+  ///     quando não recebemos ponto aceito há mais de _gpsSilenceThresholdMs.
+  ///   - _lastAcceptedGpsAtMs: timestamp do último ponto que entrou no state.
+  ///   - _gpsResubscribeCount: cap em _maxGpsResubscribes pra não entrar em
+  ///     loop se o problema é a longo prazo (permissão negada, dispositivo
+  ///     sem GPS, etc). UI mostra chip de retry após esgotar.
+  ///   - _warmupExtended: quando 60s expiram sem ponto, estendemos +30s
+  ///     antes de apertar threshold de display 500m→150m.
+  ///   - _warmupExpiredLogged: dedup do log crítico gps.warmup.gave_up.
+  Timer? _gpsSilenceWatchdog;
+  int? _lastAcceptedGpsAtMs;
+  int _gpsResubscribeCount = 0;
+  bool _warmupExtended = false;
+  bool _warmupExpiredLogged = false;
   /// Web only: timer de polling pra getCurrentPosition (browser nao
   /// emite stream sem movimento real). Native usa _gpsSub direto.
   Timer? _gpsPollTimer;
@@ -594,6 +610,19 @@ class RunBloc extends Bloc<RunEvent, RunState> with WidgetsBindingObserver {
   /// libera o DISPLAY pra UI mostrar progresso.
   static const _warmupWindowMs = 60_000;
   static const _warmupDisplayThreshold = 500.0;
+
+  /// Fix TF 84 — watchdog de silêncio do stream GPS:
+  ///   - Intervalo: 5s (barato, roda em background).
+  ///   - Threshold: 20s sem ponto aceito → dispara resubscribe + retry
+  ///     explícito de getCurrentPosition (tenta acordar o provider).
+  ///   - Cap: até 3 resubscribes por sessão. Mais que isso é bug de
+  ///     permissão/hardware — UI deve mostrar chip de retry manual.
+  ///   - Extensão de warm-up: se cruzar 60s com state.points.isEmpty,
+  ///     estendemos +30s antes de apertar threshold display 500m→150m.
+  static const _gpsSilenceCheckIntervalMs = 5_000;
+  static const _gpsSilenceThresholdMs = 20_000;
+  static const _maxGpsResubscribes = 3;
+  static const _warmupExtensionMs = 30_000;
   static const stationaryDistanceThresholdM = 10.0;
   static const _flushBatchSize = 30;
   static const _flushIntervalS = 30;
@@ -1126,9 +1155,17 @@ class RunBloc extends Bloc<RunEvent, RunState> with WidgetsBindingObserver {
           if (pos != null && !isClosed) add(_GpsUpdate(pos));
         }).catchError((_) {});
 
-        _gpsSub = Geolocator.getPositionStream(
-          locationSettings: _runLocationSettings(),
-        ).listen((pos) => add(_GpsUpdate(pos)));
+        // Fix TF 84: reset das flags de recovery e resubscribe via helper
+        // com onError + watchdog periódico. Antes: stream sem onError podia
+        // fechar silenciosamente e mapa travava até o user cancelar a
+        // corrida. Agora o watchdog re-inscreve em <=25s e a UI acende
+        // chip de retry manual após esgotar o cap.
+        _lastAcceptedGpsAtMs = null;
+        _gpsResubscribeCount = 0;
+        _warmupExtended = false;
+        _warmupExpiredLogged = false;
+        _subscribeGpsStream();
+        _startGpsSilenceWatchdog();
 
         Geolocator.getCurrentPosition(
           locationSettings: _runLocationSettings(),
@@ -1367,8 +1404,14 @@ class RunBloc extends Bloc<RunEvent, RunState> with WidgetsBindingObserver {
       // Distância só é contada com accuracy ≤ 15m (_accuracyThreshold,
       // checado mais abaixo), então a lenidade do warm-up só afeta DISPLAY.
       final startedAt = _startedAtMs;
+      // Fix TF 84: warm-up estende +30s quando 60s expiraram sem NENHUM
+      // ponto (watchdog seta _warmupExtended). Threshold display continua
+      // 500m durante toda a janela estendida.
+      final effectiveWarmupMs = _warmupExtended
+          ? _warmupWindowMs + _warmupExtensionMs
+          : _warmupWindowMs;
       final inWarmup = startedAt != null &&
-          (DateTime.now().millisecondsSinceEpoch - startedAt) < _warmupWindowMs;
+          (DateTime.now().millisecondsSinceEpoch - startedAt) < effectiveWarmupMs;
       GpsDebugStats.instance.setWarmup(inWarmup);
       final effectiveDisplay =
           inWarmup ? _warmupDisplayThreshold : _displayAccuracyThreshold;
@@ -1535,6 +1578,10 @@ class RunBloc extends Bloc<RunEvent, RunState> with WidgetsBindingObserver {
     }
     // Counter só quando o ponto realmente entra no state (não conta drops).
     if (!identical(newPoints, state.points)) {
+      // Fix TF 84: âncora do watchdog de silêncio. Sem isso, se a stream
+      // continuar entregando fixes ruins após um ponto bom, o watchdog
+      // dispara resubscribe desnecessário (falsa recuperação).
+      _lastAcceptedGpsAtMs = DateTime.now().millisecondsSinceEpoch;
       GpsDebugStats.instance.onAccepted(
         pointsCount: newPoints.length,
         firstPointAccuracy: newPoints.first.accuracy,
@@ -1776,6 +1823,114 @@ class RunBloc extends Bloc<RunEvent, RunState> with WidgetsBindingObserver {
       _pendingFlushCount = 0;
     } catch (_) {
       // Falha silenciosa — pontos estão em Hive, serão enviados no próximo flush
+    }
+  }
+
+  /// Fix TF 84: subscribe da stream GPS com onError.
+  /// Antes: `.listen(add)` sem onError — se a stream fechasse (permissão
+  /// revogada em runtime, iOS suspender GPS, provider trocar), nada era
+  /// logado nem re-tentado. O usuário via mapa parado sem clue.
+  /// Agora: agenda resubscribe em 2s no primeiro erro; watchdog cuida do
+  /// resto se persistir.
+  void _subscribeGpsStream() {
+    _gpsSub?.cancel();
+    _gpsSub = Geolocator.getPositionStream(
+      locationSettings: _runLocationSettings(),
+    ).listen(
+      (pos) => add(_GpsUpdate(pos)),
+      onError: (Object e, StackTrace st) {
+        // ignore: avoid_print
+        print('gps.stream.error err=$e');
+        Logger.error('gps.stream.error', e, st);
+        // Resubscribe defensivo após 2s — não conta no cap do watchdog
+        // porque erro do onError é sintoma diferente (stream fechada),
+        // não silêncio. Cap só protege contra loop de silêncio.
+        Future.delayed(const Duration(seconds: 2), () {
+          if (!isClosed && state.status == RunStatus.active) {
+            _subscribeGpsStream();
+          }
+        });
+      },
+      cancelOnError: false,
+    );
+  }
+
+  void _startGpsSilenceWatchdog() {
+    _gpsSilenceWatchdog?.cancel();
+    _gpsSilenceWatchdog = Timer.periodic(
+      const Duration(milliseconds: _gpsSilenceCheckIntervalMs),
+      (_) => _onGpsSilenceCheck(),
+    );
+  }
+
+  /// Fix TF 84: verifica se o stream GPS está "silencioso" (sem ponto
+  /// aceito há mais de _gpsSilenceThresholdMs) e dispara ações:
+  ///   1) Warm-up expirou sem NENHUM ponto aceito → estende +30s (uma vez).
+  ///   2) Silêncio > 20s → resubscribe stream + retry getCurrentPosition
+  ///      (até _maxGpsResubscribes vezes).
+  ///   3) Cap esgotado e ainda sem ponto → log crítico gave_up. UI deve
+  ///      acender chip de retry manual (GpsPermissionModal existente).
+  void _onGpsSilenceCheck() {
+    if (isClosed || state.status != RunStatus.active) return;
+    final startedAt = _startedAtMs;
+    if (startedAt == null) return;
+    // Pula watchdog em cenários que não usam getPositionStream nativo:
+    // web (poll timer), mock (stream artificial) e indoor (sem GPS).
+    if (kIsWeb || mockGpsService.enabled || _indoor) return;
+
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final elapsedMs = nowMs - startedAt;
+    final lastAccepted = _lastAcceptedGpsAtMs;
+    final silentMs = lastAccepted == null
+        ? elapsedMs
+        : nowMs - lastAccepted;
+
+    // Estende warm-up se cruzou 60s sem NENHUM ponto (uma vez só).
+    if (!_warmupExtended &&
+        elapsedMs >= _warmupWindowMs &&
+        state.points.isEmpty) {
+      _warmupExtended = true;
+      // ignore: avoid_print
+      print('gps.warmup.expired_no_fix elapsedMs=$elapsedMs — extendendo +30s');
+      GpsDebugStats.instance.onWarmupExtended();
+    }
+
+    // Resubscribe se silêncio ≥ threshold e ainda temos crédito.
+    if (silentMs >= _gpsSilenceThresholdMs &&
+        _gpsResubscribeCount < _maxGpsResubscribes) {
+      _gpsResubscribeCount++;
+      // ignore: avoid_print
+      print('gps.silent_watchdog.firing silentMs=$silentMs '
+          'inWarmup=${elapsedMs < (_warmupExtended ? _warmupWindowMs + _warmupExtensionMs : _warmupWindowMs)} '
+          'resubscribeCount=$_gpsResubscribeCount');
+      GpsDebugStats.instance.onSilentWatchdogFired();
+      _subscribeGpsStream();
+      // Retry explícito também — em alguns dispositivos o stream não
+      // acorda o provider sozinho; getCurrentPosition força um single-shot.
+      Geolocator.getCurrentPosition(
+        locationSettings: _runLocationSettings(),
+      ).then((pos) {
+        if (!isClosed) add(_GpsUpdate(pos));
+      }).catchError((_) {});
+      // Reseta a "âncora" de silêncio pra próxima janela contar do
+      // resubscribe (senão dispararia de novo no próximo tick).
+      _lastAcceptedGpsAtMs = nowMs;
+      return;
+    }
+
+    // Cap esgotado sem ponto → log crítico (dedup). UI trata via chip
+    // manual do GpsPermissionModal já existente.
+    if (_gpsResubscribeCount >= _maxGpsResubscribes &&
+        state.points.isEmpty &&
+        !_warmupExpiredLogged) {
+      _warmupExpiredLogged = true;
+      // ignore: avoid_print
+      print('gps.warmup.gave_up elapsedMs=$elapsedMs '
+          'resubscribeCount=$_gpsResubscribeCount');
+      Logger.warn('gps.warmup.gave_up', context: {
+        'elapsedMs': elapsedMs.toString(),
+        'resubscribeCount': _gpsResubscribeCount.toString(),
+      });
     }
   }
 
@@ -2160,6 +2315,7 @@ class RunBloc extends Bloc<RunEvent, RunState> with WidgetsBindingObserver {
     _timer?.cancel();
     _gpsPollTimer?.cancel();
     _gpsSub?.cancel();
+    _gpsSilenceWatchdog?.cancel();
     _scheduledAnalysis?.cancel();
     _stallCheckTimer?.cancel();
     _bpmFallbackPollTimer?.cancel();
@@ -2169,6 +2325,7 @@ class RunBloc extends Bloc<RunEvent, RunState> with WidgetsBindingObserver {
     _timer = null;
     _gpsPollTimer = null;
     _gpsSub = null;
+    _gpsSilenceWatchdog = null;
     _scheduledAnalysis = null;
     _stallCheckTimer = null;
     _bpmFallbackPollTimer = null;
@@ -2190,12 +2347,14 @@ class RunBloc extends Bloc<RunEvent, RunState> with WidgetsBindingObserver {
     _timer?.cancel();
     _gpsPollTimer?.cancel();
     _gpsSub?.cancel();
+    _gpsSilenceWatchdog?.cancel();
     _scheduledAnalysis?.cancel();
     _stallCheckTimer?.cancel();
     _telemetryTickTimer?.cancel();
     _timer = null;
     _gpsPollTimer = null;
     _gpsSub = null;
+    _gpsSilenceWatchdog = null;
     _scheduledAnalysis = null;
     _telemetryTickTimer = null;
     _stallCheckTimer = null;
@@ -2248,9 +2407,13 @@ class RunBloc extends Bloc<RunEvent, RunState> with WidgetsBindingObserver {
     } else if (mockGpsService.enabled) {
       _gpsSub = mockGpsService.stream().listen((pos) => add(_GpsUpdate(pos)));
     } else {
-      _gpsSub = Geolocator.getPositionStream(
-        locationSettings: _runLocationSettings(),
-      ).listen((pos) => add(_GpsUpdate(pos)));
+      // Fix TF 84: reset da âncora de silêncio (pausa longa não deve
+      // contar como "stream travado") + resubscribe via helper com
+      // onError + watchdog reativado. Não reseta o cap de resubscribes:
+      // se já esgotou em warm-up, resume não ganha crédito novo.
+      _lastAcceptedGpsAtMs = null;
+      _subscribeGpsStream();
+      _startGpsSilenceWatchdog();
     }
   }
 
@@ -2258,6 +2421,7 @@ class RunBloc extends Bloc<RunEvent, RunState> with WidgetsBindingObserver {
     // Libera o guard do router: sem corrida ativa, logout pode redirecionar.
     runInProgress.value = false;
     _gpsSub?.cancel();
+    _gpsSilenceWatchdog?.cancel();
     _gpsPollTimer?.cancel();
     _timer?.cancel();
     _flushTimer?.cancel();
@@ -2268,6 +2432,7 @@ class RunBloc extends Bloc<RunEvent, RunState> with WidgetsBindingObserver {
     // estava em foreground (caso o user voltou e finalizou pela UI).
     unawaited(runBgNotificationService.cancel());
     _gpsSub = null;
+    _gpsSilenceWatchdog = null;
     _gpsPollTimer = null;
     _timer = null;
     _flushTimer = null;

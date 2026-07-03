@@ -39,6 +39,11 @@ class GpsDebugStats {
   double _firstPointAccuracy = 0;
   bool _inWarmup = false;
   int _startedAtMs = 0;
+  // Fix TF 84 — telemetria do watchdog de silêncio:
+  //   silentWatchdogFires: vezes que o watchdog forçou resubscribe do stream
+  //   warmupExtensions: 1 se watchdog estendeu o warm-up (+30s), 0 senão
+  int _silentWatchdogFires = 0;
+  int _warmupExtensions = 0;
 
   void reset() {
     if (!_active) return;
@@ -54,7 +59,21 @@ class GpsDebugStats {
     _pointsInState = 0;
     _firstPointAccuracy = 0;
     _inWarmup = false;
+    _silentWatchdogFires = 0;
+    _warmupExtensions = 0;
     _startedAtMs = DateTime.now().millisecondsSinceEpoch;
+    _emit();
+  }
+
+  void onSilentWatchdogFired() {
+    if (!_active) return;
+    _silentWatchdogFires++;
+    _emit();
+  }
+
+  void onWarmupExtended() {
+    if (!_active) return;
+    _warmupExtensions++;
     _emit();
   }
 
@@ -125,6 +144,8 @@ class GpsDebugStats {
       pointsInState: _pointsInState,
       firstPointAccuracy: _firstPointAccuracy,
       inWarmup: _inWarmup,
+      silentWatchdogFires: _silentWatchdogFires,
+      warmupExtensions: _warmupExtensions,
       elapsedMs: DateTime.now().millisecondsSinceEpoch - _startedAtMs,
     );
   }
@@ -144,6 +165,8 @@ class GpsDebugSnapshot {
     this.pointsInState = 0,
     this.firstPointAccuracy = 0,
     this.inWarmup = false,
+    this.silentWatchdogFires = 0,
+    this.warmupExtensions = 0,
     this.elapsedMs = 0,
   });
 
@@ -159,6 +182,8 @@ class GpsDebugSnapshot {
   final int pointsInState;
   final double firstPointAccuracy;
   final bool inWarmup;
+  final int silentWatchdogFires;
+  final int warmupExtensions;
   final int elapsedMs;
 
   int get droppedTotal =>
@@ -245,7 +270,9 @@ class _GpsDebugPanelState extends State<GpsDebugPanel> {
         Text('pt[0] acc: ${s.firstPointAccuracy.toStringAsFixed(0)}m'),
         Text('last acc:  ${s.lastAccuracy.toStringAsFixed(0)}m'),
         Text('last speed:${s.lastSpeed.toStringAsFixed(1)} m/s'),
-        Text('warmup:    ${s.inWarmup ? "YES" : "no"}'),
+        Text('warmup:    ${s.inWarmup ? "YES" : "no"}'
+            '${s.warmupExtensions > 0 ? " (+30s)" : ""}'),
+        Text('wd fires:  ${s.silentWatchdogFires}'),
         Text('elapsed:   ${(s.elapsedMs / 1000).toStringAsFixed(0)}s'),
       ],
     );

@@ -25,9 +25,17 @@ class WatchTodaySessionPusher {
     try {
       final plan = await _planRemote.getCurrentPlan();
       if (plan == null) {
-        // Plano realmente não existe pro user (não onboarded ou ainda gerando).
-        // Não limpa o cache do Watch — pode estar transiente. Watch mantém
-        // o último estado conhecido até iPhone confirmar com session real.
+        // Fix TF 84: plano AUSENTE de forma CONFIRMADA (query respondeu
+        // com null, não exceção) → empurra `plan_absent: true` pra Watch
+        // limpar UserDefaults. Antes: retorno silencioso → Watch mantinha
+        // sessão fantasma do último plano visto (user viu "Sessão do Dia"
+        // que não existia mais). Transitório (exceção/rede) continua no
+        // catch abaixo sem empurrar nada.
+        await workoutRealtimeService.pushRunState({
+          'type': 'today_session',
+          'session': null,
+          'plan_absent': true,
+        });
         return;
       }
       if (!plan.isReady) {

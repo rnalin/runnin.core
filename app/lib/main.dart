@@ -52,6 +52,13 @@ Future<void> _runApp() async {
   // RunBloc — aqui é só init de canal/handler.
   unawaited(runBgNotificationService.init());
 
+  // Fix TF 84: se o processo anterior morreu no meio de uma corrida
+  // (swipe-up, crash, iOS termination em bg), a Live Activity ficou
+  // órfã na Central de Notificações — o `cancel()` daquela sessão
+  // nunca rodou. Limpa aqui no boot pra o user não ver widget zumbi.
+  // Idempotente/no-op quando não há activities.
+  unawaited(runBgNotificationService.clearOrphanLiveActivities());
+
   // Gate de manutenção / atualização obrigatória (Remote Config). Roda em
   // background — não bloqueia o boot; quando resolve, o builder do app exibe
   // a tela de bloqueio se necessário. Fail-open em caso de erro.

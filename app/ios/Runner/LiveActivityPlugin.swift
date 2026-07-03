@@ -33,6 +33,35 @@ private let laLog = OSLog(subsystem: "ai.runnin.live_activity", category: "lifec
       name: channelName, binaryMessenger: registrar.messenger())
     let instance = LiveActivityPlugin()
     registrar.addMethodCallDelegate(instance, channel: channel)
+    // Fix TF 84: se o app foi morto (swipe-up/crash) durante uma corrida,
+    // Activity fica órfã rodando no ActivityKit fora do processo — nossa
+    // ref estática vira nil no próximo launch, então handleEnd nunca
+    // consegue atacar ela. Encerra tudo no register pra garantir estado
+    // limpo. Idempotente — no-op quando não há atividades ativas.
+    if #available(iOS 16.2, *) {
+      Task { await endOrphanActivities(context: "register") }
+    }
+  }
+
+  /// Fix TF 84: encerra TODAS as instâncias de `Activity<RunActivityAttributes>`
+  /// atualmente vivas no sistema. Usado no boot (cleanup de órfãs de crash),
+  /// no `endAll` do Dart (cancel do RunBloc), e no `handleStart` (garante
+  /// que só uma activity fique visível). `.immediate` remove da lock
+  /// screen + Dynamic Island imediatamente; a Central de Notificações
+  /// respeita o mesmo policy.
+  @available(iOS 16.2, *)
+  private static func endOrphanActivities(context: String) async {
+    let all = Activity<RunActivityAttributes>.activities
+    if all.isEmpty {
+      os_log("endOrphan.noop context=%{public}@", log: laLog, type: .info, context)
+      return
+    }
+    os_log("endOrphan.count=%d context=%{public}@", log: laLog, type: .info,
+           all.count, context)
+    for activity in all {
+      await activity.end(nil, dismissalPolicy: .immediate)
+    }
+    currentActivity = nil
   }
 
   public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -91,6 +120,19 @@ private let laLog = OSLog(subsystem: "ai.runnin.live_activity", category: "lifec
     case "end":
       if #available(iOS 16.2, *) {
         handleEnd(call: call, result: result)
+      } else {
+        result(true)
+      }
+    case "endAll":
+      // Fix TF 84: encerra QUALQUER activity viva no sistema, ignorando
+      // `currentActivity`. Necessário pra atacar órfãs de crash/kill que
+      // ficaram na Central de Notificações mesmo depois do `end` normal
+      // (ref estática nula = handleEnd retornava true silencioso).
+      if #available(iOS 16.2, *) {
+        Task {
+          await LiveActivityPlugin.endOrphanActivities(context: "channel.endAll")
+          result(true)
+        }
       } else {
         result(true)
       }
@@ -157,13 +199,12 @@ private let laLog = OSLog(subsystem: "ai.runnin.live_activity", category: "lifec
     let bpm = intOf(args["bpm"])
     let sessionType = (args["sessionType"] as? String) ?? "Corrida"
 
-    // Se já existe activity rodando, encerra a velha antes de criar nova
-    // (evita acúmulo se o Dart chamar start 2x sem end no meio — pode
-    // acontecer em casos de crash do isolate).
-    if let old = LiveActivityPlugin.currentActivity as? Activity<RunActivityAttributes> {
-      Task {
-        await old.end(old.content, dismissalPolicy: .immediate)
-      }
+    // Fix TF 84: encerra TODAS as activities existentes antes de criar
+    // uma nova. Antes: só matávamos `currentActivity` (ref estática) —
+    // se o app foi morto e reaberto, órfãs do processo anterior ficavam
+    // vivas em paralelo. Agora garantimos uma única activity visível.
+    Task {
+      await LiveActivityPlugin.endOrphanActivities(context: "start.cleanup")
     }
 
     let attributes = RunActivityAttributes(sessionType: sessionType)
@@ -229,13 +270,12 @@ private let laLog = OSLog(subsystem: "ai.runnin.live_activity", category: "lifec
 
   @available(iOS 16.2, *)
   private func handleEnd(call: FlutterMethodCall, result: @escaping FlutterResult) {
-    guard let activity = LiveActivityPlugin.currentActivity as? Activity<RunActivityAttributes> else {
-      result(true)
-      return
-    }
+    // Fix TF 84: se `currentActivity` está nil MAS o sistema tem activity
+    // viva (crash + relaunch = ref estática perdida), o guard antigo saía
+    // silencioso e a órfã persistia na Central de Notificações. Agora
+    // encerramos tudo — cobre ambos casos com o mesmo caminho.
     Task {
-      await activity.end(activity.content, dismissalPolicy: .immediate)
-      LiveActivityPlugin.currentActivity = nil
+      await LiveActivityPlugin.endOrphanActivities(context: "channel.end")
       result(true)
     }
   }

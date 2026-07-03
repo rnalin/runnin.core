@@ -267,9 +267,16 @@ class WatchRunState: ObservableObject {
                 // load) empurrava session: null e nuked UserDefaults →
                 // Watch perdia sessão no próximo boot.
                 todaySession = nil
+            } else if context["plan_absent"] as? Bool == true {
+                // Fix TF 84: iPhone confirmou que o user NÃO TEM plano
+                // ativo (query respondeu null, não exceção). Limpa cache
+                // igual rest_day. Antes: Watch mantinha sessão do último
+                // plano visto pra sempre porque o pusher retornava
+                // silenciosamente em plan == null.
+                todaySession = nil
             }
-            // Se vier session: null SEM rest_day flag → IGNORA. Mantém
-            // o que tinha no cache local (UserDefaults).
+            // Se vier session: null SEM rest_day nem plan_absent → IGNORA
+            // (é transitório). Mantém o que tinha no cache local.
         default:
             break
         }

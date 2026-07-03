@@ -365,13 +365,17 @@ class RunBgNotificationService {
   Future<void> cancel() async {
     if (!_isSupported) return;
     _lastPayload = null;
-    // Encerra a Live Activity primeiro (se rolou). dismissalPolicy
-    // .immediate no plugin nativo tira do lock screen na hora.
-    if (_liveActivityStarted) {
+    // Fix TF 84: SEMPRE chama endAll (não gata em _liveActivityStarted).
+    // Antes: se o gate deu falso-negativo (init logo após crash com órfã
+    // rodando, ou update trocou o valor) o `end` era pulado e a activity
+    // ficava pra sempre na Central de Notificações. `endAll` no plugin
+    // enumera todas as Activity<RunActivityAttributes> vivas e encerra
+    // cada uma com dismissalPolicy .immediate — idempotente.
+    if (Platform.isIOS) {
       try {
-        await _liveActivityChannel.invokeMethod('end');
+        await _liveActivityChannel.invokeMethod('endAll');
       } catch (e, st) {
-        Logger.error('live_activity.end_failed', e, st);
+        Logger.error('live_activity.end_all_failed', e, st);
       }
       _liveActivityStarted = false;
     }
@@ -379,6 +383,20 @@ class RunBgNotificationService {
       await _plugin.cancel(_notifId);
     } catch (e, st) {
       Logger.error('run_bg_notif.cancel_failed', e, st);
+    }
+  }
+
+  /// Fix TF 84: chamada no boot pra limpar Live Activities órfãs de sessões
+  /// anteriores (crash, force-kill durante corrida, background termination).
+  /// Idempotente — plugin nativo faz no-op quando não há activities vivas.
+  /// Best-effort: falhas silenciosas via catch (só logamos).
+  Future<void> clearOrphanLiveActivities() async {
+    if (!_isSupported || !Platform.isIOS) return;
+    try {
+      await _liveActivityChannel.invokeMethod('endAll');
+      Logger.info('live_activity.boot_clear_ok');
+    } catch (e, st) {
+      Logger.error('live_activity.boot_clear_failed', e, st);
     }
   }
 
