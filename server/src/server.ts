@@ -19,15 +19,32 @@ import { statsRouter } from '@modules/stats';
 import { weatherRouter } from '@modules/weather/http/weather.routes';
 import { badgesRouter } from '@modules/badges/http/badges.routes';
 import { s6LiveHttpProxy } from '@shared/infra/s6ai/s6-proxy';
+import { docsRouter } from '@shared/infra/openapi/docs.routes';
 
 export function createServer(): express.Application {
   const app = express();
 
-  app.use(helmet());
+  // helmet default bloqueia CSS/JS inline do Swagger UI. Configuração
+  // seletiva: mantém defaults, mas libera scripts/styles inline no /docs
+  // (a UI bundle serve tudo inline).
+  app.use(helmet({
+    contentSecurityPolicy: {
+      directives: {
+        ...helmet.contentSecurityPolicy.getDefaultDirectives(),
+        'script-src': ["'self'", "'unsafe-inline'"],
+        'style-src': ["'self'", "'unsafe-inline'"],
+        'img-src': ["'self'", 'data:'],
+      },
+    },
+  }));
   app.use(cors());
   app.use(compression());
   app.use(express.json({ limit: '1mb' }));
   app.use(requestIdMiddleware);
+
+  // OpenAPI + Swagger UI (/docs e /openapi.json). Antes de auth pra ficar
+  // acessível sem token — decision doc-first: qualquer um pode ver o contrato.
+  app.use(docsRouter);
 
   // Health check (sem auth)
   app.get('/health', (_req, res) => {

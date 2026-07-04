@@ -235,7 +235,7 @@ class _GpsDebugPanelState extends State<GpsDebugPanel> {
                   style: const TextStyle(
                     color: Colors.white,
                     fontSize: 10,
-                    fontFamily: 'monospace',
+                    fontFamily: 'Menlo',
                     height: 1.3,
                   ),
                   child: _expanded
